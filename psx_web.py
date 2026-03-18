@@ -10,7 +10,7 @@ import math
 import os
 import re
 import requests
-from datetime import datetime, timedelta
+from datetime import datetime, timedelta, timezone
 
 try:
     from flask import Flask, jsonify, render_template, request
@@ -271,6 +271,18 @@ def get_stock_data(symbol: str, period: str = "1mo"):
     ma50 = close.rolling(50).mean()
     rsi  = compute_rsi(close)
 
+    # ── Bollinger Bands (20, 2σ) ──
+    bb_std   = close.rolling(20).std()
+    bb_upper = ma20 + 2 * bb_std
+    bb_lower = ma20 - 2 * bb_std
+
+    # ── MACD (12, 26, 9) ──
+    ema12       = close.ewm(span=12, adjust=False).mean()
+    ema26       = close.ewm(span=26, adjust=False).mean()
+    macd_line   = ema12 - ema26
+    macd_signal = macd_line.ewm(span=9, adjust=False).mean()
+    macd_hist   = macd_line - macd_signal
+
     current_price = _live_price if _live_price else float(close.iloc[-1])
     prev_close    = _live_ldcp if _live_ldcp else (float(close.iloc[-2]) if len(close) > 1 else current_price)
     change_pct    = ((current_price - prev_close) / prev_close) * 100
@@ -317,6 +329,17 @@ def get_stock_data(symbol: str, period: str = "1mo"):
         score += 1
     elif latest_vol < avg_vol * 0.5:
         signals.append({"text": "Low volume — weak conviction", "type": "neutral"})
+
+    # ── MACD crossover ──
+    if len(macd_line) >= 2:
+        ml, sl = macd_line.iloc[-1], macd_signal.iloc[-1]
+        ml2, sl2 = macd_line.iloc[-2], macd_signal.iloc[-2]
+        if ml > sl and ml2 <= sl2:
+            signals.append({"text": "MACD bullish crossover — momentum turning up", "type": "bullish"})
+            score += 1
+        elif ml < sl and ml2 >= sl2:
+            signals.append({"text": "MACD bearish crossover — momentum turning down", "type": "bearish"})
+            score -= 1
 
     if current_price <= low_52w * 1.05:
         signals.append({"text": "Near 52-week low — possible value entry", "type": "bullish"})
@@ -405,7 +428,13 @@ def get_stock_data(symbol: str, period: str = "1mo"):
             "vol_colors": vol_colors,
             "ma20":       clean_list(ma20.round(2).tolist()),
             "ma50":       clean_list(ma50.round(2).tolist()),
+            "bb_upper":   clean_list(bb_upper.round(2).tolist()),
+            "bb_lower":   clean_list(bb_lower.round(2).tolist()),
             "rsi":        clean_list(rsi.round(1).tolist()),
+            "macd":       clean_list(macd_line.round(3).tolist()),
+            "macd_signal":clean_list(macd_signal.round(3).tolist()),
+            "macd_hist":  clean_list(macd_hist.round(3).tolist()),
+            "macd_colors":["#0ecb81" if (v or 0) >= 0 else "#f6465d" for v in macd_hist.fillna(0).tolist()],
         },
     }, None
 
@@ -424,11 +453,222 @@ def save_favs(favs):
         json.dump(favs, f, indent=2)
 
 
+# ── Fundamentals scraper ──────────────────────────────────
+
+def fetch_fundamentals(symbol: str):
+    """Scrape annual/quarterly financials + report PDFs from dps.psx.com.pk/company/{symbol}."""
+    try:
+        url = f"https://dps.psx.com.pk/company/{symbol.upper()}"
+        resp = requests.get(url, timeout=12, headers={"User-Agent": "Mozilla/5.0"})
+        resp.raise_for_status()
+        html = resp.text
+
+        # ── Helper: parse a financials table ──────────────
+        def _parse_fin_table(section_html):
+            years = re.findall(r'<th[^>]*class="right"[^>]*>([^<]+)<', section_html)
+            rows = {}
+            for row_m in re.finditer(
+                r'<tr>\s*<td>([^<]+)</td>(.*?)</tr>', section_html, re.S
+            ):
+                label = row_m.group(1).strip()
+                vals = re.findall(r'<span[^>]*>([\d,\.\-]+)</span>', row_m.group(2))
+                rows[label] = []
+                for v in vals:
+                    try:
+                        rows[label].append(float(v.replace(',', '')))
+                    except:
+                        rows[label].append(None)
+            return years, rows
+
+        # ── Annual financials ──────────────────────────────
+        annual_years, annual_rows, quarterly_periods, quarterly_rows = [], {}, [], {}
+        fin_idx = html.find('id="financials"')
+        if fin_idx >= 0:
+            fin_html = html[fin_idx:fin_idx + 8000]
+
+            # Split Annual / Quarterly panels (target tabs__panel divs, not the nav items)
+            ann_m = re.search(r'tabs__panel[^"]*"\s+data-name="Annual">(.*?)tabs__panel[^"]*"\s+data-name="Quarterly"', fin_html, re.S)
+            qtr_m = re.search(r'tabs__panel[^"]*"\s+data-name="Quarterly">(.*?)</div>\s*</div>\s*</div>\s*</div>', fin_html, re.S)
+
+            if ann_m:
+                annual_years, annual_rows = _parse_fin_table(ann_m.group(1))
+            if qtr_m:
+                quarterly_periods, quarterly_rows = _parse_fin_table(qtr_m.group(1))
+
+        # ── Report PDFs (announcements section) ───────────
+        reports = []
+        # each row: <td>DATE</td><td>TITLE</td><td>...<a href="/download/document/ID.pdf">PDF</a></td>
+        for row_m in re.finditer(
+            r'<tr>\s*<td>([\w ,]+\d{4})</td>\s*<td>(.*?)</td>\s*<td>(.*?)</td>\s*</tr>',
+            html, re.S
+        ):
+            date_str = row_m.group(1).strip()
+            title = re.sub(r'<[^>]+>', '', row_m.group(2)).strip()
+            pdf_m = re.search(r'/download/document/(\d+\.pdf)', row_m.group(3))
+            if not pdf_m or not title:
+                continue
+            reports.append({
+                "date":  date_str,
+                "title": title,
+                "url":   f"https://dps.psx.com.pk{pdf_m.group(0)}",
+            })
+
+        # ── Fundamental analysis signals ───────────────────
+        fund_signals = []
+        short_term = "NEUTRAL"
+        long_term  = "NEUTRAL"
+        score_fund = 0
+
+        sales   = annual_rows.get("Sales", [])
+        pat     = annual_rows.get("Profit after Taxation", [])
+        eps_ann = annual_rows.get("EPS", [])
+
+        # Revenue growth (most recent vs prev year)
+        if len(sales) >= 2 and sales[0] and sales[1]:
+            rev_growth = (sales[0] - sales[1]) / abs(sales[1]) * 100
+            if rev_growth > 10:
+                fund_signals.append({"type": "bullish", "text": f"Revenue grew {rev_growth:.1f}% YoY — strong topline growth"})
+                score_fund += 1
+            elif rev_growth < -5:
+                fund_signals.append({"type": "bearish", "text": f"Revenue fell {abs(rev_growth):.1f}% YoY — topline pressure"})
+                score_fund -= 1
+            else:
+                fund_signals.append({"type": "neutral", "text": f"Revenue grew {rev_growth:.1f}% YoY — stable"})
+
+        # Multi-year revenue trend
+        if len(sales) >= 3 and all(s for s in sales[:3]):
+            growing = sales[0] > sales[1] > sales[2]
+            if growing:
+                fund_signals.append({"type": "bullish", "text": "3-year revenue trend: consistently growing — long-term positive"})
+                score_fund += 1
+
+        # EPS trend
+        if len(eps_ann) >= 2 and eps_ann[0] and eps_ann[1]:
+            eps_growth = (eps_ann[0] - eps_ann[1]) / abs(eps_ann[1]) * 100
+            if eps_growth > 15:
+                fund_signals.append({"type": "bullish", "text": f"EPS grew {eps_growth:.1f}% YoY — earnings improving"})
+                score_fund += 1
+            elif eps_growth < -10:
+                fund_signals.append({"type": "bearish", "text": f"EPS fell {abs(eps_growth):.1f}% YoY — earnings deteriorating"})
+                score_fund -= 1
+
+        # Profit margin
+        if sales and pat and sales[0] and pat[0]:
+            margin = pat[0] / sales[0] * 100
+            if margin > 15:
+                fund_signals.append({"type": "bullish", "text": f"Net profit margin {margin:.1f}% — highly profitable"})
+                score_fund += 1
+            elif margin > 5:
+                fund_signals.append({"type": "neutral", "text": f"Net profit margin {margin:.1f}% — adequate"})
+            else:
+                fund_signals.append({"type": "bearish", "text": f"Net profit margin {margin:.1f}% — thin margins"})
+                score_fund -= 1
+
+        # Quarterly EPS trend (recent 2 quarters)
+        qeps = quarterly_rows.get("EPS", [])
+        if len(qeps) >= 2 and qeps[0] and qeps[1]:
+            qeps_change = qeps[0] - qeps[1]
+            if qeps_change > 0:
+                fund_signals.append({"type": "bullish", "text": f"Latest quarterly EPS {qeps[0]:.2f} vs {qeps[1]:.2f} prior — improving"})
+                score_fund += 1
+            elif qeps_change < 0:
+                fund_signals.append({"type": "bearish", "text": f"Latest quarterly EPS {qeps[0]:.2f} vs {qeps[1]:.2f} prior — declining"})
+                score_fund -= 1
+
+        # Overall recommendation
+        if score_fund >= 3:
+            long_term  = "BUY"
+            short_term = "BUY"
+        elif score_fund == 2:
+            long_term  = "BUY"
+            short_term = "HOLD"
+        elif score_fund == 1:
+            long_term  = "HOLD"
+            short_term = "HOLD"
+        elif score_fund <= -2:
+            long_term  = "SELL"
+            short_term = "SELL"
+        elif score_fund == -1:
+            long_term  = "HOLD"
+            short_term = "SELL"
+
+        return {
+            "annual": {
+                "years": annual_years,
+                "sales":   [clean(v) for v in annual_rows.get("Sales", [])],
+                "pat":     [clean(v) for v in annual_rows.get("Profit after Taxation", [])],
+                "eps":     [clean(v) for v in annual_rows.get("EPS", [])],
+            },
+            "quarterly": {
+                "periods": quarterly_periods,
+                "sales":   [clean(v) for v in quarterly_rows.get("Sales", [])],
+                "pat":     [clean(v) for v in quarterly_rows.get("Profit after Taxation", [])],
+                "eps":     [clean(v) for v in quarterly_rows.get("EPS", [])],
+            },
+            "reports":    reports[:10],
+            "signals":    fund_signals,
+            "short_term": short_term,
+            "long_term":  long_term,
+            "score":      score_fund,
+        }
+    except Exception as e:
+        return {"error": str(e)}
+
+
 # ── Routes ────────────────────────────────────────────────
 
 @app.route("/")
 def index():
     return render_template("index.html")
+
+
+# ── Market status ─────────────────────────────────────────
+
+PKT = timezone(timedelta(hours=5))   # Pakistan Standard Time = UTC+5
+
+def get_market_status():
+    now = datetime.now(PKT)
+    wd  = now.weekday()          # 0=Mon … 4=Fri, 5=Sat, 6=Sun
+    h, m = now.hour, now.minute
+    after_open  = (h > 9)  or (h == 9  and m >= 30)
+    before_close= (h < 15) or (h == 15 and m <= 30)
+    is_open = (wd < 5) and after_open and before_close
+
+    # Next open time
+    days_until_open = 1
+    if wd == 4 and not after_open:   days_until_open = 0   # Fri before open
+    elif wd == 4:                     days_until_open = 3   # Fri after close → Mon
+    elif wd == 5:                     days_until_open = 2   # Sat → Mon
+    elif wd == 6:                     days_until_open = 1   # Sun → Mon
+    elif not after_open:              days_until_open = 0   # weekday before open
+
+    next_open_dt = now.replace(hour=9, minute=30, second=0, microsecond=0)
+    if days_until_open > 0:
+        next_open_dt = next_open_dt + timedelta(days=days_until_open)
+
+    return {
+        "is_open":    is_open,
+        "time_pkt":   now.strftime("%H:%M"),
+        "date_pkt":   now.strftime("%a, %d %b %Y"),
+        "day":        now.strftime("%A"),
+        "next_open":  next_open_dt.strftime("%a %d %b, 09:30 PKT") if not is_open else None,
+        "closes_at":  "15:30 PKT" if is_open else None,
+    }
+
+
+@app.route("/api/market-status")
+def market_status():
+    return jsonify(get_market_status())
+
+
+@app.route("/api/live/<symbol>")
+def live_quote(symbol):
+    """Lightweight endpoint for real-time polling — returns current price + OHLV only."""
+    q = fetch_psx_live_quote(symbol.upper())
+    if not q:
+        return jsonify({"error": "No live data"}), 404
+    status = get_market_status()
+    return jsonify({**q, "market_open": status["is_open"], "time_pkt": status["time_pkt"]})
 
 
 @app.route("/api/symbols")
@@ -443,6 +683,12 @@ def analyze(symbol):
     data, err = get_stock_data(symbol.upper(), period)
     if err:
         return jsonify({"error": err}), 400
+    return jsonify(data)
+
+
+@app.route("/api/fundamentals/<symbol>")
+def fundamentals(symbol):
+    data = fetch_fundamentals(symbol.upper())
     return jsonify(data)
 
 
@@ -475,4 +721,4 @@ def remove_favorite(symbol):
 
 if __name__ == "__main__":
     print("\n  PSX Analyzer  →  http://localhost:5000\n")
-    app.run(debug=False, port=5000)
+    app.run(debug=False, port=8080)
