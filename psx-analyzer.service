@@ -1,0 +1,13 @@
+[Unit]
+Description=PSX Analyzer Gunicorn Service
+After=network.target
+
+[Service]
+User=getcounts
+Group=www-data
+WorkingDirectory=/home/getcounts/www/ai.psx.getcounts.com
+Environment="PATH=/home/getcounts/.local/bin:/usr/local/bin:/usr/bin:/bin"
+ExecStart=/home/getcounts/.local/bin/gunicorn -c gunicorn_config.py wsgi:app
+
+[Install]
+WantedBy=multi-user.target
